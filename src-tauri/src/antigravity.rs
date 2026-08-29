@@ -2,8 +2,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::{blocking::Client, StatusCode};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::Cursor;
@@ -30,6 +33,17 @@ const KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
 fn keyring_target_name() -> String {
     format!("{KEYRING_SERVICE}:{KEYRING_ACCOUNT}")
 }
+/// Handy's bundle/app identifier, used to place the cache beside its own data.
+const APP_IDENTIFIER: &str = "com.pais.handy";
+/// Encrypted cache of agy's short-lived access token.
+const CACHE_FILE_NAME: &str = "antigravity-session.enc";
+/// Keychain entry holding the key that encrypts the cache file. Handy owns this
+/// one (unlike agy's entry), so its authorization is stable across refreshes.
+/// Only the macOS key store uses these; elsewhere the key falls back to a file.
+#[cfg(target_os = "macos")]
+const CACHE_KEY_SERVICE: &str = "com.pais.handy.antigravity";
+#[cfg(target_os = "macos")]
+const CACHE_KEY_ACCOUNT: &str = "session-cache-key";
 const TOKEN_REFRESH_MARGIN_SECONDS: i64 = 60;
 const AGY_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reading the keychain can raise a GUI approval prompt the user has to accept,
@@ -62,7 +76,7 @@ struct TokenFile {
     token: TokenDetails,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 struct TokenDetails {
     access_token: String,
     expiry: String,
@@ -135,6 +149,9 @@ impl TokenSource {
 pub struct AntigravityClient {
     agy_path: PathBuf,
     token_source: TokenSource,
+    /// Binds cache entries to one credential store, so switching sources (or
+    /// pointing the override elsewhere) can never serve a stale token.
+    cache_key: String,
     project_id: Option<String>,
     model_id: Option<String>,
 }
@@ -144,9 +161,11 @@ impl AntigravityClient {
         let home = home_dir()?;
         let token_source = token_source(&home);
         let agy_path = find_agy(&home)?;
+        let cache_key = token_source.describe();
         let client = Self {
             agy_path,
             token_source,
+            cache_key,
             project_id: None,
             model_id: None,
         };
@@ -340,49 +359,332 @@ impl AntigravityClient {
         )))
     }
 
+    /// Return a usable access token, reading the credential store as rarely as
+    /// possible.
+    ///
+    /// Each read of the platform keyring can raise a GUI authorization prompt,
+    /// so this resolves through a cache first and touches the keyring only when
+    /// the cached token is missing, expiring, or explicitly rejected. A single
+    /// call performs at most one keyring read per refresh attempt.
     fn access_token(&self, force_refresh: bool) -> Result<String> {
-        let current = self.token_source.read().ok();
-        let needs_refresh = force_refresh
-            || current
-                .as_ref()
-                .map(|token| token.needs_refresh_at(Utc::now()))
-                .transpose()?
-                .unwrap_or(true);
+        if force_refresh {
+            // The server rejected what we had; make sure no layer replays it.
+            self.invalidate_cached_token();
+        } else if let Some(token) = self.cached_token() {
+            return Ok(token);
+        }
 
-        if needs_refresh {
-            let _guard = refresh_lock()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Another caller may have refreshed while this one waited.
-            let refreshed_by_peer = !force_refresh
-                && self
-                    .token_source
-                    .read()
-                    .ok()
-                    .map(|token| token.needs_refresh_at(Utc::now()))
-                    .transpose()?
-                    == Some(false);
-            if !refreshed_by_peer {
-                refresh_with_agy(&self.agy_path)?;
+        let _guard = refresh_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Another caller may have refreshed while this one waited on the lock.
+        if !force_refresh {
+            if let Some(token) = self.cached_token() {
+                return Ok(token);
             }
         }
 
-        let token = self.token_source.read().map_err(|error| {
-            anyhow!(
-                "Could not read agy's login from {}: {error}. Run 'agy' in Terminal and sign in.",
-                self.token_source.describe()
-            )
-        })?;
+        // One read of the real store, reused for the freshness check below.
+        let stored = self.read_and_cache().ok();
+        let usable = stored.as_ref().is_some_and(|token| {
+            !force_refresh && token.needs_refresh_at(Utc::now()).is_ok_and(|stale| !stale)
+        });
+
+        let token = if usable {
+            stored.expect("usable implies a stored token")
+        } else {
+            refresh_with_agy(&self.agy_path)?;
+            self.read_and_cache().map_err(|error| {
+                anyhow!(
+                    "Could not read agy's login from {}: {error}. Run 'agy' in Terminal and sign in.",
+                    self.token_source.describe()
+                )
+            })?
+        };
+
         if token.needs_refresh_at(Utc::now())? {
             bail!(
                 "agy did not refresh its OAuth session. Run 'agy models' in Terminal, then try again."
             );
         }
         if token.access_token.trim().is_empty() {
-            bail!("agy's OAuth token file contains an empty access token")
+            bail!("agy's OAuth session contains an empty access token")
         }
         Ok(token.access_token)
     }
+
+    /// A still-valid token from the in-memory or on-disk cache, if any.
+    fn cached_token(&self) -> Option<String> {
+        let now = Utc::now();
+        let cached = token_cache().get(&self.cache_key)?;
+        if cached.needs_refresh_at(now).ok()? {
+            return None;
+        }
+        Some(cached.access_token)
+    }
+
+    /// Drop the cached token everywhere it may be held.
+    fn invalidate_cached_token(&self) {
+        token_cache().forget(&self.cache_key);
+    }
+
+    /// Read the real credential store exactly once and cache what it returns.
+    fn read_and_cache(&self) -> Result<TokenDetails> {
+        let token = self.token_source.read()?;
+        token_cache().put(&self.cache_key, &token);
+        Ok(token)
+    }
+}
+
+/// Process-wide cache in front of the platform credential store.
+///
+/// Every keyring read can raise a GUI authorization prompt, and agy rewrites
+/// its entry on each refresh, which resets the entry's ACL. Without a cache an
+/// ad-hoc signed build re-prompts constantly. Cached tokens are short-lived
+/// access tokens only: the refresh token is never cached, and an entry is only
+/// ever served while it is still inside its validity window.
+struct TokenCache {
+    memory: Mutex<HashMap<String, TokenDetails>>,
+}
+
+fn token_cache() -> &'static TokenCache {
+    static CACHE: OnceLock<TokenCache> = OnceLock::new();
+    CACHE.get_or_init(|| TokenCache {
+        memory: Mutex::new(HashMap::new()),
+    })
+}
+
+impl TokenCache {
+    fn get(&self, key: &str) -> Option<TokenDetails> {
+        if let Some(token) = self.lock().get(key).cloned() {
+            return Some(token);
+        }
+        // Cold process: fall back to the encrypted on-disk copy, then promote it.
+        let token = read_encrypted_cache(key)?;
+        self.lock().insert(key.to_string(), token.clone());
+        Some(token)
+    }
+
+    fn put(&self, key: &str, token: &TokenDetails) {
+        self.lock().insert(key.to_string(), token.clone());
+        if let Err(error) = write_encrypted_cache(key, token) {
+            // The cache is an optimization; losing it only costs a prompt.
+            log::debug!("Could not persist the Antigravity token cache: {error}");
+        }
+    }
+
+    fn forget(&self, key: &str) {
+        self.lock().remove(key);
+        clear_encrypted_cache();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, TokenDetails>> {
+        self.memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Where the encrypted cache lives. Kept beside Handy's other state so it is
+/// removed with the app's data, and overridable for tests.
+fn cache_file_path() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("HANDY_ANTIGRAVITY_CACHE_PATH").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let home = home_dir().ok()?;
+    Some(platform_cache_dir(&home).join(CACHE_FILE_NAME))
+}
+
+/// Fetch (or create) the 32-byte key that encrypts the cache file.
+///
+/// This lives in a keychain entry Handy creates itself. That matters: because
+/// Handy is the creating process, the OS grants it access without prompting,
+/// unlike agy's entry whose ACL is reset every time agy rewrites it.
+fn cache_encryption_key() -> Result<[u8; 32]> {
+    static KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    KEY.get_or_init(|| load_or_create_cache_key().ok())
+        .ok_or_else(|| anyhow!("no cache encryption key is available"))
+}
+
+fn load_or_create_cache_key() -> Result<[u8; 32]> {
+    if let Some(existing) = read_cache_key() {
+        return Ok(existing);
+    }
+    let mut fresh = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut fresh)
+        .map_err(|_| anyhow!("failed to generate a cache key"))?;
+    store_cache_key(&fresh)?;
+    Ok(fresh)
+}
+
+#[cfg(target_os = "macos")]
+fn read_cache_key() -> Option<[u8; 32]> {
+    let raw =
+        security_framework::passwords::get_generic_password(CACHE_KEY_SERVICE, CACHE_KEY_ACCOUNT)
+            .ok()?;
+    BASE64.decode(raw).ok()?.try_into().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn store_cache_key(key: &[u8; 32]) -> Result<()> {
+    security_framework::passwords::set_generic_password(
+        CACHE_KEY_SERVICE,
+        CACHE_KEY_ACCOUNT,
+        BASE64.encode(key).as_bytes(),
+    )
+    .map_err(|error| anyhow!("failed to store the cache key in the keychain ({error})"))
+}
+
+/// Elsewhere the key sits next to the cache in the user's private data
+/// directory. That is weaker than a keyring, so it is only a fallback; the
+/// point of encrypting at rest is to avoid leaving a bare OAuth token in a
+/// world-readable file.
+#[cfg(not(target_os = "macos"))]
+fn read_cache_key() -> Option<[u8; 32]> {
+    let path = cache_key_fallback_path()?;
+    let encoded = fs::read_to_string(path).ok()?;
+    BASE64.decode(encoded.trim()).ok()?.try_into().ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn store_cache_key(key: &[u8; 32]) -> Result<()> {
+    let path = cache_key_fallback_path().ok_or_else(|| anyhow!("no location for the cache key"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("failed to create the cache directory")?;
+    }
+    write_private_file(&path, BASE64.encode(key).as_bytes())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cache_key_fallback_path() -> Option<PathBuf> {
+    Some(platform_cache_dir(&home_dir().ok()?).join("antigravity-session.key"))
+}
+
+/// Encrypt and store the token, readable only by this user.
+///
+/// AES-256-GCM binds the ciphertext to `key` as additional authenticated data,
+/// so a cache entry written for one credential source cannot be replayed as
+/// another, and any tampering fails the tag check instead of parsing.
+fn write_encrypted_cache(key: &str, token: &TokenDetails) -> Result<()> {
+    let Some(path) = cache_file_path() else {
+        return Ok(());
+    };
+    let plaintext = serde_json::to_vec(token).context("failed to serialize the token")?;
+    let secret = cache_encryption_key()?;
+
+    let mut nonce = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("failed to generate a nonce"))?;
+
+    let unbound = UnboundKey::new(&AES_256_GCM, &secret)
+        .map_err(|_| anyhow!("failed to construct the cache key"))?;
+    let sealing = LessSafeKey::new(unbound);
+    let mut buffer = plaintext;
+    sealing
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(key.as_bytes()),
+            &mut buffer,
+        )
+        .map_err(|_| anyhow!("failed to encrypt the token cache"))?;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("failed to create the cache directory")?;
+    }
+
+    // Write to a temporary file and rename, so a crash cannot leave a partial
+    // cache, and create it 0600 so only this user can read it.
+    let temporary = path.with_extension("tmp");
+    let mut payload = nonce.to_vec();
+    payload.extend_from_slice(&buffer);
+    write_private_file(&temporary, &payload)?;
+    fs::rename(&temporary, &path).context("failed to install the cache file")?;
+    Ok(())
+}
+
+/// Load and decrypt the cached token, treating any problem as a cache miss.
+fn read_encrypted_cache(key: &str) -> Option<TokenDetails> {
+    let path = cache_file_path()?;
+    let payload = fs::read(&path).ok()?;
+    if payload.len() <= NONCE_LEN {
+        return None;
+    }
+    let (nonce, ciphertext) = payload.split_at(NONCE_LEN);
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
+    let secret = cache_encryption_key().ok()?;
+
+    let unbound = UnboundKey::new(&AES_256_GCM, &secret).ok()?;
+    let opening = LessSafeKey::new(unbound);
+    let mut buffer = ciphertext.to_vec();
+    let plaintext = opening
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(key.as_bytes()),
+            &mut buffer,
+        )
+        .ok()?;
+    serde_json::from_slice(plaintext).ok()
+}
+
+/// Remove the cached token, e.g. once it can no longer be trusted.
+fn clear_encrypted_cache() {
+    if let Some(path) = cache_file_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Create a file readable only by its owner.
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .context("failed to create the cache file")?;
+    file.write_all(bytes)
+        .context("failed to write the cache file")?;
+    Ok(())
+}
+
+/// Windows has no mode bits; the per-user AppData directory is the boundary,
+/// and the contents are encrypted regardless.
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes).context("failed to write the cache file")
+}
+
+/// Handy's per-user data directory, matching where Tauri puts app data.
+#[cfg(target_os = "macos")]
+fn platform_cache_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join(APP_IDENTIFIER)
+}
+
+#[cfg(windows)]
+fn platform_cache_dir(home: &Path) -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
+        .join(APP_IDENTIFIER)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn platform_cache_dir(home: &Path) -> PathBuf {
+    env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"))
+        .join(APP_IDENTIFIER)
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -847,6 +1149,105 @@ mod tests {
     /// go-keyring documents the Windows equivalent of a service/account pair as
     /// a single `cmdkey /generic:"service:user"` target, so the joined name is
     /// what Credential Manager must be asked for.
+    fn sample_token(expiry: &str) -> TokenDetails {
+        TokenDetails {
+            access_token: "cached-secret".to_string(),
+            expiry: expiry.to_string(),
+        }
+    }
+
+    /// Isolate the cache file per test so they never share state.
+    ///
+    /// The cache path comes from a process-wide environment variable, so these
+    /// tests must not run concurrently. A dedicated mutex serializes them
+    /// regardless of the harness's thread count.
+    fn with_temp_cache<T>(name: &str, body: impl FnOnce() -> T) -> T {
+        static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let path = std::env::temp_dir().join(format!(
+            "handy-antigravity-cache-{}-{name}.enc",
+            std::process::id()
+        ));
+        std::env::set_var("HANDY_ANTIGRAVITY_CACHE_PATH", &path);
+        let result = body();
+        let _ = fs::remove_file(&path);
+        std::env::remove_var("HANDY_ANTIGRAVITY_CACHE_PATH");
+        result
+    }
+
+    /// The whole point of the cache: a token survives a round trip to disk so
+    /// the platform keyring is not consulted (and cannot prompt) again.
+    #[test]
+    fn encrypted_cache_round_trips_a_token() {
+        with_temp_cache("roundtrip", || {
+            let token = sample_token("2030-01-02T03:04:05Z");
+            write_encrypted_cache("source-a", &token).unwrap();
+
+            let restored = read_encrypted_cache("source-a").expect("cache miss");
+            assert_eq!(restored.access_token, token.access_token);
+            assert_eq!(restored.expiry, token.expiry);
+        });
+    }
+
+    /// The cache file must not contain the token in the clear.
+    #[test]
+    fn cache_file_does_not_contain_the_plaintext_token() {
+        with_temp_cache("opaque", || {
+            write_encrypted_cache("source-a", &sample_token("2030-01-02T03:04:05Z")).unwrap();
+            let raw = fs::read(cache_file_path().unwrap()).unwrap();
+            assert!(
+                !raw.windows(13).any(|window| window == b"cached-secret"),
+                "the access token was written in plaintext"
+            );
+        });
+    }
+
+    /// A cache entry is bound to its credential source, so an entry written for
+    /// one source cannot be replayed as another.
+    #[test]
+    fn cache_entry_is_bound_to_its_source() {
+        with_temp_cache("binding", || {
+            write_encrypted_cache("source-a", &sample_token("2030-01-02T03:04:05Z")).unwrap();
+            assert!(read_encrypted_cache("source-b").is_none());
+        });
+    }
+
+    /// Tampering must fail the authentication tag rather than yield a token.
+    #[test]
+    fn tampered_cache_is_rejected() {
+        with_temp_cache("tamper", || {
+            write_encrypted_cache("source-a", &sample_token("2030-01-02T03:04:05Z")).unwrap();
+            let path = cache_file_path().unwrap();
+            let mut raw = fs::read(&path).unwrap();
+            let last = raw.len() - 1;
+            raw[last] ^= 0xff;
+            fs::write(&path, raw).unwrap();
+
+            assert!(read_encrypted_cache("source-a").is_none());
+        });
+    }
+
+    /// An expired cached token must never be served: the freshness check is what
+    /// keeps the cache from outliving the credential it copies.
+    #[test]
+    fn expired_cached_token_is_not_reused() {
+        let expired = sample_token("2000-01-02T03:04:05Z");
+        assert!(expired.needs_refresh_at(Utc::now()).unwrap());
+    }
+
+    #[test]
+    fn clearing_the_cache_removes_the_file() {
+        with_temp_cache("clear", || {
+            write_encrypted_cache("source-a", &sample_token("2030-01-02T03:04:05Z")).unwrap();
+            assert!(cache_file_path().unwrap().exists());
+            clear_encrypted_cache();
+            assert!(!cache_file_path().unwrap().exists());
+        });
+    }
+
     #[test]
     fn windows_target_name_joins_service_and_account() {
         assert_eq!(keyring_target_name(), "gemini:antigravity");
