@@ -21,7 +21,7 @@
 //! icon/menu/tooltip, so those must only ever be set through the applier.
 
 use crate::managers::history::{HistoryEntry, HistoryManager};
-use crate::managers::model::ModelManager;
+use crate::managers::model::{ModelManager, ModelSource};
 use crate::managers::transcription::TranscriptionManager;
 use crate::settings;
 use crate::tray_i18n::get_tray_translations;
@@ -319,7 +319,7 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
         .state::<Arc<ModelManager>>()
         .get_available_models()
         .into_iter()
-        .filter(|m| m.is_downloaded)
+        .filter(|m| m.is_downloaded && !matches!(m.source, ModelSource::Remote))
         .map(|m| (m.id, m.name))
         .collect();
     downloaded_models.sort_by(|a, b| a.1.cmp(&b.1));

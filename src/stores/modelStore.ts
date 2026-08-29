@@ -38,7 +38,7 @@ interface ModelsStore {
   loadModels: () => Promise<void>;
   loadCurrentModel: () => Promise<void>;
   rescanLocalModels: () => Promise<void>;
-  selectModel: (modelId: string) => Promise<boolean>;
+  selectModel: (modelId: string, allowRemote?: boolean) => Promise<boolean>;
   downloadModel: (modelId: string) => Promise<boolean>;
   cancelDownload: (modelId: string) => Promise<boolean>;
   deleteModel: (modelId: string) => Promise<boolean>;
@@ -142,10 +142,10 @@ export const useModelStore = create<ModelsStore>()(
       }
     },
 
-    selectModel: async (modelId: string) => {
+    selectModel: async (modelId: string, allowRemote = false) => {
       try {
         set({ error: null });
-        const result = await commands.setActiveModel(modelId);
+        const result = await commands.setActiveModel(modelId, allowRemote);
         if (result.status === "ok") {
           set({ currentModel: modelId });
           return true;

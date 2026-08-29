@@ -1,3 +1,4 @@
+use crate::antigravity::AntigravityClient;
 use crate::audio_toolkit::{
     apply_custom_words, detect_output_language, normalize_transcription_output,
     remove_filler_words, OutputLanguageEvidence,
@@ -188,6 +189,7 @@ enum LoadedEngine {
     GigaAM(GigaAMModel),
     Canary(CanaryModel),
     Cohere(CohereModel),
+    Antigravity(AntigravityClient),
 }
 
 /// RAII guard that clears the `is_loading` flag and notifies waiters on drop.
@@ -517,7 +519,11 @@ impl TranscriptionManager {
             return Err(anyhow::anyhow!(error_msg));
         }
 
-        let model_path = self.model_manager.get_model_path(model_id)?;
+        let model_path = if matches!(model_info.engine_type, EngineType::Antigravity) {
+            None
+        } else {
+            Some(self.model_manager.get_model_path(model_id)?)
+        };
 
         // Drop the current engine BEFORE building the new one so transcribe-cpp
         // frees the previous native context first — avoids holding two models at
@@ -579,7 +585,10 @@ impl TranscriptionManager {
                     .map(transcribe_device_label)
                     .unwrap_or_else(|| "automatic".to_string());
                 let model_options = ModelOptions { backend, device };
-                let model = Model::load_with(&model_path, &model_options).map_err(|e| {
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
+                let model = Model::load_with(model_path, &model_options).map_err(|e| {
                     let error_msg = format!("Failed to load whisper model {}: {}", model_id, e);
                     emit_loading_failed(&error_msg);
                     anyhow::anyhow!(error_msg)
@@ -627,18 +636,22 @@ impl TranscriptionManager {
                 LoadedEngine::TranscribeCpp(session)
             }
             EngineType::Parakeet => {
-                let engine =
-                    ParakeetModel::load(&model_path, &Quantization::Int8).map_err(|e| {
-                        let error_msg =
-                            format!("Failed to load parakeet model {}: {}", model_id, e);
-                        emit_loading_failed(&error_msg);
-                        anyhow::anyhow!(error_msg)
-                    })?;
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
+                let engine = ParakeetModel::load(model_path, &Quantization::Int8).map_err(|e| {
+                    let error_msg = format!("Failed to load parakeet model {}: {}", model_id, e);
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
                 LoadedEngine::Parakeet(engine)
             }
             EngineType::Moonshine => {
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
                 let engine = MoonshineModel::load(
-                    &model_path,
+                    model_path,
                     MoonshineVariant::Base,
                     &Quantization::default(),
                 )
@@ -650,7 +663,10 @@ impl TranscriptionManager {
                 LoadedEngine::Moonshine(engine)
             }
             EngineType::MoonshineStreaming => {
-                let engine = StreamingModel::load(&model_path, 0, &Quantization::default())
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
+                let engine = StreamingModel::load(model_path, 0, &Quantization::default())
                     .map_err(|e| {
                         let error_msg = format!(
                             "Failed to load moonshine streaming model {}: {}",
@@ -662,8 +678,11 @@ impl TranscriptionManager {
                 LoadedEngine::MoonshineStreaming(engine)
             }
             EngineType::SenseVoice => {
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
                 let engine =
-                    SenseVoiceModel::load(&model_path, &Quantization::Int8).map_err(|e| {
+                    SenseVoiceModel::load(model_path, &Quantization::Int8).map_err(|e| {
                         let error_msg =
                             format!("Failed to load SenseVoice model {}: {}", model_id, e);
                         emit_loading_failed(&error_msg);
@@ -672,7 +691,10 @@ impl TranscriptionManager {
                 LoadedEngine::SenseVoice(engine)
             }
             EngineType::GigaAM => {
-                let engine = GigaAMModel::load(&model_path, &Quantization::Int8).map_err(|e| {
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
+                let engine = GigaAMModel::load(model_path, &Quantization::Int8).map_err(|e| {
                     let error_msg = format!("Failed to load gigaam model {}: {}", model_id, e);
                     emit_loading_failed(&error_msg);
                     anyhow::anyhow!(error_msg)
@@ -680,7 +702,10 @@ impl TranscriptionManager {
                 LoadedEngine::GigaAM(engine)
             }
             EngineType::Canary => {
-                let engine = CanaryModel::load(&model_path, &Quantization::Int8).map_err(|e| {
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
+                let engine = CanaryModel::load(model_path, &Quantization::Int8).map_err(|e| {
                     let error_msg = format!("Failed to load canary model {}: {}", model_id, e);
                     emit_loading_failed(&error_msg);
                     anyhow::anyhow!(error_msg)
@@ -688,12 +713,24 @@ impl TranscriptionManager {
                 LoadedEngine::Canary(engine)
             }
             EngineType::Cohere => {
-                let engine = CohereModel::load(&model_path, &Quantization::Int8).map_err(|e| {
+                let model_path = model_path
+                    .as_ref()
+                    .expect("local engine requires model path");
+                let engine = CohereModel::load(model_path, &Quantization::Int8).map_err(|e| {
                     let error_msg = format!("Failed to load cohere model {}: {}", model_id, e);
                     emit_loading_failed(&error_msg);
                     anyhow::anyhow!(error_msg)
                 })?;
                 LoadedEngine::Cohere(engine)
+            }
+            EngineType::Antigravity => {
+                let client = AntigravityClient::new().map_err(|e| {
+                    let error_msg = format!("Antigravity is not ready: {e}");
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+                info!("Loaded Antigravity cloud transcription backend");
+                LoadedEngine::Antigravity(client)
             }
         };
 
@@ -775,6 +812,7 @@ impl TranscriptionManager {
             Some(LoadedEngine::TranscribeCpp(session)) => {
                 Some(session.model().backend().to_string())
             }
+            Some(LoadedEngine::Antigravity(_)) => Some("antigravity".to_string()),
             Some(_) => Some("onnx".to_string()),
             None => None,
         }
@@ -1418,6 +1456,17 @@ impl TranscriptionManager {
                             .transcribe(&audio, &options)
                             .map(|r| r.text)
                             .map_err(|e| anyhow::anyhow!("Cohere transcription failed: {}", e))
+                    }
+                    LoadedEngine::Antigravity(client) => {
+                        output_was_translated = settings.translate_to_english;
+                        applied_language_hint = if validated_language == "auto" {
+                            None
+                        } else {
+                            Some(validated_language.clone())
+                        };
+                        client
+                            .transcribe(&audio, &validated_language, settings.translate_to_english)
+                            .map_err(|e| anyhow::anyhow!("Antigravity transcription failed: {e}"))
                     }
                 }
             }));

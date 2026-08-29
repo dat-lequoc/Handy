@@ -152,7 +152,13 @@
     },
     "cancel": "Abbrechen",
     "cancelDownload": "Download abbrechen",
-    "legacy": "Veraltet"
+    "legacy": "Veraltet",
+    "cloud": "Cloud",
+    "cloudConsent": {
+      "title": "Use Antigravity Cloud?",
+      "message": "Recorded audio will be sent to Google for transcription using the account currently signed in to Antigravity CLI (agy). Handy reads agy's short-lived access token but never uses or stores its refresh token. Continue?",
+      "confirm": "Use Cloud Transcription"
+    }
   },
   "settings": {
     "modelSettings": {

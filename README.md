@@ -2,9 +2,9 @@
 
 [![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.com/invite/WVBeWsNXK4)
 
-**A free, open source, and extensible speech-to-text application that works completely offline.**
+**A free, open source, and extensible speech-to-text application with offline local models.**
 
-Handy is a cross-platform desktop application that provides simple, privacy-focused speech transcription. Press a shortcut, speak, and have your words appear in any text field. This happens on your own computer without sending any information to the cloud.
+Handy is a cross-platform desktop application that provides simple, privacy-focused speech transcription. Local models keep your voice on your computer. This fork also includes an explicitly opt-in Antigravity Cloud backend; see [Antigravity Cloud Transcription](#antigravity-cloud-transcription-this-fork).
 
 ## Why Handy?
 
@@ -24,7 +24,7 @@ Handy isn't trying to be the best speech-to-text app—it's trying to be the mos
 3. **Release** and Handy processes your speech using Whisper
 4. **Get** your transcribed text pasted directly into whatever app you're using
 
-The process is entirely local:
+With a local model selected, the process is entirely local:
 
 - Silence is filtered using VAD (Voice Activity Detection) with Silero
 - Transcription uses your choice of models:
@@ -48,6 +48,51 @@ The process is entirely local:
 ### Development Setup
 
 For detailed build instructions including platform-specific requirements, see [BUILD.md](BUILD.md).
+
+## Antigravity Cloud Transcription (This Fork)
+
+This fork adds **Antigravity Cloud** as an optional transcription backend. All
+existing local models remain unchanged and are still the default privacy-first
+choice. Antigravity is never auto-selected and is omitted from the menu-bar
+quick switcher because those paths cannot display cloud consent.
+
+When you explicitly select Antigravity Cloud, Handy warns that the completed
+recording will be sent to Google for transcription. It then uses the account
+already authenticated by the Antigravity CLI (`agy`):
+
+1. Install `agy` on the Mac and sign in once in Terminal.
+2. Verify the session with `agy models`.
+3. Build and launch this fork, then select **Antigravity Cloud** in Handy's
+   onboarding or **Settings → Models**.
+
+Handy reads agy's own token file at
+`~/.gemini/antigravity-cli/antigravity-oauth-token`. It uses the short-lived
+access token but never uses or persists the refresh token, and it embeds no
+OAuth client secrets. If the access token is near expiry,
+Handy runs `agy models` and lets agy refresh its own session before rereading
+the token file. The audio request is sent directly to the Cloud Code API with
+endpoint fallback and the current server-advertised Flash model.
+
+For a packaged macOS app, the GUI environment may not inherit your shell
+`PATH`. The backend also checks `~/.local/bin/agy`, `~/bin/agy`,
+`/opt/homebrew/bin/agy`, and `/usr/local/bin/agy`. To override detection,
+launch Handy with `HANDY_AGY_PATH=/absolute/path/to/agy`. For testing, the
+token path can similarly be overridden with `HANDY_ANTIGRAVITY_TOKEN_PATH`.
+
+### Build and Install on macOS
+
+Follow [BUILD.md](BUILD.md), then from this checkout:
+
+```bash
+bun install
+bun run tauri build
+```
+
+The app bundle is produced under `src-tauri/target/release/bundle/macos/` and
+the DMG under `src-tauri/target/release/bundle/dmg/`. Copy the app to
+`/Applications`, then grant Microphone and Accessibility permissions when
+prompted. Intel Macs additionally need the ONNX Runtime environment documented
+in [BUILD.md](BUILD.md#intel-mac-x86_64).
 
 ## Integrations
 

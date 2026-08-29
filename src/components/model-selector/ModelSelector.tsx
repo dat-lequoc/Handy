@@ -3,6 +3,10 @@ import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
 import { commands } from "@/bindings";
 import { getTranslatedModelName } from "../../lib/utils/modelTranslation";
+import {
+  confirmRemoteModelSelection,
+  isRemoteModel,
+} from "../../lib/utils/remoteModel";
 import { useModelStore } from "../../stores/modelStore";
 import ModelStatusButton from "./ModelStatusButton";
 import ModelDropdown from "./ModelDropdown";
@@ -141,10 +145,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({ onError }) => {
   }, [selectModel]);
 
   const handleModelSelect = async (modelId: string) => {
+    const model = models.find((candidate) => candidate.id === modelId);
+    if (!(await confirmRemoteModelSelection(model, t))) return;
+
     setPendingModelId(modelId);
     setModelError(null);
     setShowModelDropdown(false);
-    const success = await selectModel(modelId);
+    const success = await selectModel(modelId, isRemoteModel(model));
     if (!success) {
       setPendingModelId(null);
       setModelStatus("error");

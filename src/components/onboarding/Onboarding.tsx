@@ -7,6 +7,10 @@ import type { ModelCardStatus } from "./ModelCard";
 import ModelCard, { isLegacySource } from "./ModelCard";
 import HandyTextLogo from "../icons/HandyTextLogo";
 import { useModelStore } from "../../stores/modelStore";
+import {
+  confirmRemoteModelSelection,
+  isRemoteModel,
+} from "../../lib/utils/remoteModel";
 
 interface OnboardingProps {
   onModelSelected: () => void;
@@ -80,7 +84,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
       hasStartedSelection.current = true;
 
       // Model is ready — select it and transition
-      selectModel(selectedModelId).then((success) => {
+      selectModel(selectedModelId, isRemoteModel(model)).then((success) => {
         if (success) {
           onModelSelected();
         } else {
@@ -119,7 +123,9 @@ const Onboarding: React.FC<OnboardingProps> = ({ onModelSelected }) => {
     }
   };
 
-  const handleSelectExistingModel = (modelId: string) => {
+  const handleSelectExistingModel = async (modelId: string) => {
+    const model = models.find((candidate) => candidate.id === modelId);
+    if (!(await confirmRemoteModelSelection(model, t))) return;
     setSelectedModelId(modelId);
   };
 

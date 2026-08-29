@@ -18,11 +18,15 @@ import {
   supportsLanguageCode,
 } from "@/lib/constants/languages.ts";
 import type { ModelInfo } from "@/bindings";
+import {
+  confirmRemoteModelSelection,
+  isRemoteModel,
+} from "@/lib/utils/remoteModel";
 
 // check if model supports a language based on its supported_languages list
-const modelSupportsLanguage = (model: ModelInfo, langCode: string): boolean => {
-  return supportsLanguageCode(model.supported_languages, langCode);
-};
+const modelSupportsLanguage = (model: ModelInfo, langCode: string): boolean =>
+  isRemoteModel(model) ||
+  supportsLanguageCode(model.supported_languages, langCode);
 
 // Legacy models are the blob (Url-sourced) .bin/ONNX downloads, superseded by
 // the catalog GGUFs. They stay runnable when already on disk, but we no longer
@@ -129,9 +133,12 @@ export const ModelsSettings: React.FC = () => {
   };
 
   const handleModelSelect = async (modelId: string) => {
+    const model = models.find((candidate) => candidate.id === modelId);
+    if (!(await confirmRemoteModelSelection(model, t))) return;
+
     setSwitchingModelId(modelId);
     try {
-      await selectModel(modelId);
+      await selectModel(modelId, isRemoteModel(model));
     } finally {
       setSwitchingModelId(null);
     }

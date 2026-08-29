@@ -1,6 +1,7 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelInfo } from "@/bindings";
+import { isRemoteModel } from "../../lib/utils/remoteModel";
 import {
   getTranslatedModelName,
   getTranslatedModelDescription,
@@ -58,6 +59,11 @@ const ModelDropdown: React.FC<ModelDropdownProps> = ({
                     {model.supports_streaming && (
                       <span className="ms-1.5 text-[10px] font-medium text-logo-primary/70 uppercase">
                         {t("modelSelector.streaming")}
+                      </span>
+                    )}
+                    {isRemoteModel(model) && (
+                      <span className="ms-1.5 text-[10px] font-medium text-logo-primary/70 uppercase">
+                        {t("modelSelector.cloud")}
                       </span>
                     )}
                   </div>

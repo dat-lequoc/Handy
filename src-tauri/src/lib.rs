@@ -1,4 +1,5 @@
 mod actions;
+mod antigravity;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple_intelligence;
 mod audio_feedback;
@@ -297,7 +298,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 }
                 let app_clone = app.clone();
                 std::thread::spawn(move || {
-                    match commands::models::switch_active_model(&app_clone, &model_id) {
+                    match commands::models::switch_active_model(&app_clone, &model_id, false) {
                         Ok(()) => {
                             log::info!("Model switched to {} via tray.", model_id);
                         }

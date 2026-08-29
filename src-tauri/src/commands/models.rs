@@ -1,4 +1,4 @@
-use crate::managers::model::{ModelInfo, ModelManager};
+use crate::managers::model::{ModelInfo, ModelManager, ModelSource};
 use crate::managers::transcription::{ModelStateEvent, TranscriptionManager};
 use crate::settings::{get_settings, write_settings, ModelUnloadTimeout};
 use log::error;
@@ -92,7 +92,11 @@ pub async fn delete_model(
 /// Validates the model, updates the persisted setting, and loads the model
 /// unless the unload timeout is set to "Immediately" (in which case the model
 /// will be loaded on-demand during the next transcription).
-pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String> {
+pub fn switch_active_model(
+    app: &AppHandle,
+    model_id: &str,
+    allow_remote: bool,
+) -> Result<(), String> {
     let model_manager = app.state::<Arc<ModelManager>>();
     let transcription_manager = app.state::<Arc<TranscriptionManager>>();
 
@@ -110,6 +114,12 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
 
     if !model_info.is_downloaded {
         return Err(format!("Model not downloaded: {}", model_id));
+    }
+    if matches!(model_info.source, ModelSource::Remote) && !allow_remote {
+        return Err(
+            "Remote transcription requires explicit confirmation because audio leaves this device."
+                .to_string(),
+        );
     }
 
     let settings = get_settings(app);
@@ -165,8 +175,9 @@ pub async fn set_active_model(
     _model_manager: State<'_, Arc<ModelManager>>,
     _transcription_manager: State<'_, Arc<TranscriptionManager>>,
     model_id: String,
+    allow_remote: bool,
 ) -> Result<(), String> {
-    switch_active_model(&app_handle, &model_id)
+    switch_active_model(&app_handle, &model_id, allow_remote)
 }
 
 #[tauri::command]

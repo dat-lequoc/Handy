@@ -36,6 +36,8 @@ pub enum EngineType {
     GigaAM,
     Canary,
     Cohere,
+    /// Cloud transcription using the account authenticated by Antigravity CLI.
+    Antigravity,
 }
 
 /// Where a model comes from and how Handy obtains it — the routing discriminant
@@ -55,6 +57,9 @@ pub enum ModelSource {
     /// Already present on disk — a user-provided custom model, or one discovered
     /// in a shared cache. Nothing to download.
     Local,
+    /// Remote service with no model artifact on disk. Selecting it may send audio
+    /// off-device; UI callers must obtain explicit user confirmation.
+    Remote,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1105,6 +1110,37 @@ impl ModelManager {
             },
         );
 
+        // Antigravity is opt-in cloud transcription. It is always available when
+        // agy is installed, but never selected automatically (see
+        // auto_select_model_if_needed). Loading performs the actual availability
+        // and authentication check so the model list itself remains side-effect free.
+        available_models.insert(
+            "antigravity".to_string(),
+            ModelInfo {
+                id: "antigravity".to_string(),
+                name: "Antigravity Cloud".to_string(),
+                description: "Uses the signed-in Antigravity CLI account. Audio is sent to Google."
+                    .to_string(),
+                filename: String::new(),
+                source: ModelSource::Remote,
+                size_mb: 0,
+                is_downloaded: true,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: false,
+                engine_type: EngineType::Antigravity,
+                accuracy_score: 0.92,
+                speed_score: 0.90,
+                supports_translation: true,
+                is_recommended: false,
+                supported_languages: Vec::new(),
+                supports_language_selection: true,
+                is_custom: false,
+                supports_streaming: false,
+                supports_language_detection: true,
+            },
+        );
+
         // Seed the bundled offline catalog before the on-disk scans, so a model
         // already in the HF cache dedups onto its richer catalog entry (the scans
         // only insert ids not already present) instead of showing as a bare cache
@@ -1370,6 +1406,12 @@ impl ModelManager {
         let mut vanished_alternates: Vec<String> = Vec::new();
 
         for model in models.values_mut() {
+            if matches!(model.source, ModelSource::Remote) {
+                model.is_downloaded = true;
+                model.is_downloading = false;
+                model.partial_size = 0;
+                continue;
+            }
             if let ModelSource::HuggingFace { repo_id, revision } = &model.source {
                 // A models-dir copy counts too: mirror-fallback downloads land
                 // there, and it makes manual drop-ins of catalog files work.
@@ -1510,7 +1552,7 @@ impl ModelManager {
             if let Some(available_model) = self
                 .get_available_models()
                 .into_iter()
-                .find(|model| model.is_downloaded)
+                .find(|model| model.is_downloaded && !matches!(model.source, ModelSource::Remote))
             {
                 info!(
                     "Auto-selecting model: {} ({})",
@@ -2169,6 +2211,11 @@ impl ModelManager {
             ModelSource::Local => {
                 return Err(anyhow::anyhow!("No download source for model"));
             }
+            ModelSource::Remote => {
+                return Err(anyhow::anyhow!(
+                    "Remote transcription backends require no download"
+                ));
+            }
         };
         let model_path = self.models_dir.join(&model_info.filename);
         let partial_path = self
@@ -2361,6 +2408,12 @@ impl ModelManager {
 
         debug!("ModelManager: Found model info: {:?}", model_info);
 
+        if matches!(model_info.source, ModelSource::Remote) {
+            return Err(anyhow::anyhow!(
+                "Built-in remote backends cannot be deleted"
+            ));
+        }
+
         if let ModelSource::HuggingFace { repo_id, revision } = &model_info.source {
             let is_alternate_quant =
                 Self::is_catalog_alternate_quant(repo_id, &model_info.filename);
@@ -2474,6 +2527,13 @@ impl ModelManager {
         let model_info = self
             .get_model_info(model_id)
             .ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+
+        if matches!(model_info.source, ModelSource::Remote) {
+            return Err(anyhow::anyhow!(
+                "Remote backend has no local model path: {}",
+                model_id
+            ));
+        }
 
         if !model_info.is_downloaded {
             return Err(anyhow::anyhow!("Model not available: {}", model_id));
