@@ -65,13 +65,19 @@ already authenticated by the Antigravity CLI (`agy`):
 3. Build and launch this fork, then select **Antigravity Cloud** in Handy's
    onboarding or **Settings → Models**.
 
-Handy reads agy's own token file at
-`~/.gemini/antigravity-cli/antigravity-oauth-token`. It uses the short-lived
+Handy reads agy's own stored session. Current agy builds keep it in the OS
+keyring under service `gemini`, account `antigravity` — the macOS login
+keychain, the Linux Secret Service (via `secret-tool`), or the Windows
+Credential Manager (target `gemini:antigravity`); older builds wrote a token
+file at
+`~/.gemini/antigravity-cli/antigravity-oauth-token`, which is still used when
+present. The first keychain read may raise a system prompt asking you to allow
+Handy access to that entry, because agy created it. Handy uses the short-lived
 access token but never uses or persists the refresh token, and it embeds no
-OAuth client secrets. If the access token is near expiry,
-Handy runs `agy models` and lets agy refresh its own session before rereading
-the token file. The audio request is sent directly to the Cloud Code API with
-endpoint fallback and the current server-advertised Flash model.
+OAuth client secrets. If the access token is near expiry, Handy runs
+`agy models` and lets agy refresh its own session before rereading it. The
+audio request is sent directly to the Cloud Code API with endpoint fallback and
+the current server-advertised Flash model.
 
 For a packaged macOS app, the GUI environment may not inherit your shell
 `PATH`. The backend also checks `~/.local/bin/agy`, `~/bin/agy`,

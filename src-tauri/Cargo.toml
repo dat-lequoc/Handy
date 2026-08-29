@@ -121,6 +121,9 @@ windows = { version = "0.61.3", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_UI_WindowsAndMessaging",
+  # Reads the Credential Manager entry where the Antigravity CLI (agy) keeps
+  # its OAuth session, mirroring the macOS keychain path.
+  "Win32_Security_Credentials",
 ] }
 winreg = "0.55"
 
@@ -155,6 +158,9 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-service-management = "0.3.2"
+# Reads the login-keychain entry where the Antigravity CLI (agy) keeps its OAuth
+# session. Pinned to the version already in this project's dependency graph.
+security-framework = "=3.7.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk-layer-shell = { version = "0.8", features = ["v0_6"] }

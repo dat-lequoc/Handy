@@ -9,13 +9,32 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Token file written by older agy builds. Current agy keeps the session in the
+/// OS keyring instead, so this is only a compatibility path.
 const TOKEN_RELATIVE_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+/// agy persists its OAuth session with go-keyring. On macOS that is a generic
+/// password in the login keychain under this service/account pair.
+const KEYRING_SERVICE: &str = "gemini";
+const KEYRING_ACCOUNT: &str = "antigravity";
+/// go-keyring base64-encodes stored values behind this marker.
+const KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
+/// go-keyring addresses a Windows Credential Manager generic credential by a
+/// single "service:account" target name, per its own documented CLI equivalent
+/// (`cmdkey /generic:"service:user"`). Only the Windows reader needs it, but
+/// the test suite asserts the format on every platform.
+#[cfg(any(windows, test))]
+fn keyring_target_name() -> String {
+    format!("{KEYRING_SERVICE}:{KEYRING_ACCOUNT}")
+}
 const TOKEN_REFRESH_MARGIN_SECONDS: i64 = 60;
 const AGY_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Reading the keychain can raise a GUI approval prompt the user has to accept,
+/// so allow for a human in the loop but never block a load thread forever.
+const KEYCHAIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const API_TIMEOUT: Duration = Duration::from_secs(180);
 const FALLBACK_MODEL: &str = "gemini-3.7-flash-tiered";
 const API_ENDPOINTS: &[&str] = &[
@@ -78,13 +97,44 @@ impl ApiError {
     }
 }
 
+/// Where agy keeps the OAuth session Handy borrows.
+///
+/// Current agy builds store the session in the OS keyring, and only older
+/// builds wrote a token file. Handy reads whichever one this install actually
+/// has so a working `agy` login is never reported as "not signed in".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenSource {
+    /// Explicit override, or a token file left by an older agy build.
+    File(PathBuf),
+    /// agy's go-keyring entry in the OS credential store.
+    Keyring,
+}
+
+impl TokenSource {
+    fn describe(&self) -> String {
+        match self {
+            Self::File(path) => path.display().to_string(),
+            Self::Keyring => {
+                format!("the OS keyring ({KEYRING_SERVICE}/{KEYRING_ACCOUNT})")
+            }
+        }
+    }
+
+    fn read(&self) -> Result<TokenDetails> {
+        match self {
+            Self::File(path) => read_token_file(path),
+            Self::Keyring => read_token_from_keyring(),
+        }
+    }
+}
+
 /// Batch transcription client backed by the signed-in Antigravity CLI account.
 ///
-/// Handy never owns or refreshes Google OAuth credentials. It reads agy's token
-/// file and asks agy itself to refresh the session when it is close to expiry.
+/// Handy never owns or refreshes Google OAuth credentials. It reads agy's own
+/// stored session and asks agy itself to refresh it when it is close to expiry.
 pub struct AntigravityClient {
     agy_path: PathBuf,
-    token_path: PathBuf,
+    token_source: TokenSource,
     project_id: Option<String>,
     model_id: Option<String>,
 }
@@ -92,11 +142,11 @@ pub struct AntigravityClient {
 impl AntigravityClient {
     pub fn new() -> Result<Self> {
         let home = home_dir()?;
-        let token_path = token_path(&home);
+        let token_source = token_source(&home);
         let agy_path = find_agy(&home)?;
         let client = Self {
             agy_path,
-            token_path,
+            token_source,
             project_id: None,
             model_id: None,
         };
@@ -291,7 +341,7 @@ impl AntigravityClient {
     }
 
     fn access_token(&self, force_refresh: bool) -> Result<String> {
-        let current = read_token(&self.token_path).ok();
+        let current = self.token_source.read().ok();
         let needs_refresh = force_refresh
             || current
                 .as_ref()
@@ -305,7 +355,9 @@ impl AntigravityClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Another caller may have refreshed while this one waited.
             let refreshed_by_peer = !force_refresh
-                && read_token(&self.token_path)
+                && self
+                    .token_source
+                    .read()
                     .ok()
                     .map(|token| token.needs_refresh_at(Utc::now()))
                     .transpose()?
@@ -315,10 +367,10 @@ impl AntigravityClient {
             }
         }
 
-        let token = read_token(&self.token_path).map_err(|error| {
+        let token = self.token_source.read().map_err(|error| {
             anyhow!(
-                "Could not read agy's login at {}: {error}. Run 'agy' in Terminal and sign in.",
-                self.token_path.display()
+                "Could not read agy's login from {}: {error}. Run 'agy' in Terminal and sign in.",
+                self.token_source.describe()
             )
         })?;
         if token.needs_refresh_at(Utc::now())? {
@@ -341,11 +393,23 @@ fn home_dir() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("Could not determine the home directory needed to find agy"))
 }
 
-fn token_path(home: &Path) -> PathBuf {
-    env::var_os("HANDY_ANTIGRAVITY_TOKEN_PATH")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(TOKEN_RELATIVE_PATH))
+/// Pick the credential store this install actually uses.
+///
+/// An explicit `HANDY_ANTIGRAVITY_TOKEN_PATH` always wins so tests and unusual
+/// setups stay in control. Otherwise a legacy token file is used when present,
+/// and current agy installs fall through to the OS keyring.
+fn token_source(home: &Path) -> TokenSource {
+    if let Some(path) = env::var_os("HANDY_ANTIGRAVITY_TOKEN_PATH").filter(|path| !path.is_empty())
+    {
+        return TokenSource::File(PathBuf::from(path));
+    }
+
+    let legacy = home.join(TOKEN_RELATIVE_PATH);
+    if legacy.is_file() {
+        return TokenSource::File(legacy);
+    }
+
+    TokenSource::Keyring
 }
 
 fn find_agy(home: &Path) -> Result<PathBuf> {
@@ -360,18 +424,13 @@ fn find_agy(home: &Path) -> Result<PathBuf> {
         );
     }
 
-    if let Some(path) = find_on_path("agy") {
-        return Ok(path);
+    for name in AGY_BINARY_NAMES {
+        if let Some(path) = find_on_path(name) {
+            return Ok(path);
+        }
     }
 
-    let candidates = [
-        home.join(".local/bin/agy"),
-        home.join("bin/agy"),
-        PathBuf::from("/opt/homebrew/bin/agy"),
-        PathBuf::from("/usr/local/bin/agy"),
-        PathBuf::from("/usr/bin/agy"),
-    ];
-    candidates
+    agy_install_candidates(home)
         .into_iter()
         .find(|path| path.is_file())
         .ok_or_else(|| {
@@ -380,6 +439,49 @@ fn find_agy(home: &Path) -> Result<PathBuf> {
             )
         })
 }
+
+/// Well-known install locations, checked only after `PATH`. A packaged GUI app
+/// does not always inherit the user's shell `PATH`.
+#[cfg(not(windows))]
+fn agy_install_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".local/bin/agy"),
+        home.join("bin/agy"),
+        PathBuf::from("/opt/homebrew/bin/agy"),
+        PathBuf::from("/usr/local/bin/agy"),
+        PathBuf::from("/usr/bin/agy"),
+    ]
+}
+
+#[cfg(windows)]
+fn agy_install_candidates(home: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for name in AGY_BINARY_NAMES {
+        candidates.push(home.join(".local").join("bin").join(name));
+        candidates.push(home.join("bin").join(name));
+    }
+    for variable in ["LOCALAPPDATA", "APPDATA", "ProgramFiles"] {
+        let Some(base) = env::var_os(variable).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        for name in AGY_BINARY_NAMES {
+            candidates.push(
+                PathBuf::from(&base)
+                    .join("Antigravity")
+                    .join("bin")
+                    .join(name),
+            );
+            candidates.push(PathBuf::from(&base).join("Antigravity").join(name));
+        }
+    }
+    candidates
+}
+
+/// On Windows an executable needs its extension; elsewhere the bare name is it.
+#[cfg(windows)]
+const AGY_BINARY_NAMES: &[&str] = &["agy.exe", "agy.cmd", "agy.bat", "agy"];
+#[cfg(not(windows))]
+const AGY_BINARY_NAMES: &[&str] = &["agy"];
 
 fn find_on_path(binary: &str) -> Option<PathBuf> {
     env::var_os("PATH").and_then(|path| {
@@ -420,11 +522,151 @@ fn refresh_with_agy(agy_path: &Path) -> Result<()> {
     }
 }
 
-fn read_token(path: &Path) -> Result<TokenDetails> {
+fn read_token_file(path: &Path) -> Result<TokenDetails> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let token: TokenFile = serde_json::from_str(&contents)
-        .with_context(|| format!("failed to parse {}", path.display()))?;
+    parse_token_payload(&contents).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+/// Read agy's session out of the OS credential store.
+///
+/// The read is done on a helper thread because the platform store can raise a
+/// GUI approval prompt: Handy is not the process that created the entry, so the
+/// OS asks the user to allow access. Without the timeout an ignored prompt would
+/// wedge model loading indefinitely.
+fn read_token_from_keyring() -> Result<TokenDetails> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(read_keyring_secret());
+    });
+
+    match receiver.recv_timeout(KEYCHAIN_READ_TIMEOUT) {
+        Ok(secret) => parse_token_payload(&secret?),
+        Err(mpsc::RecvTimeoutError::Timeout) => bail!(
+            "timed out waiting for access to the OS keyring. Approve Handy's request for the '{}' entry and try again",
+            KEYRING_SERVICE
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("the OS keyring read did not complete")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_keyring_secret() -> Result<String> {
+    let secret =
+        security_framework::passwords::get_generic_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            .map_err(|error| {
+                anyhow!("the login keychain has no readable '{KEYRING_SERVICE}' entry ({error})")
+            })?;
+    String::from_utf8(secret).context("the keychain entry is not valid UTF-8")
+}
+
+/// go-keyring stores Secret Service items with `service` and `username`
+/// attributes, which is exactly what `secret-tool lookup` queries.
+#[cfg(target_os = "linux")]
+fn read_keyring_secret() -> Result<String> {
+    let output = Command::new("secret-tool")
+        .args([
+            "lookup",
+            "service",
+            KEYRING_SERVICE,
+            "username",
+            KEYRING_ACCOUNT,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to run 'secret-tool' to read agy's login from the keyring")?;
+    if !output.status.success() {
+        bail!("'secret-tool' found no '{KEYRING_SERVICE}' entry for agy");
+    }
+    let secret =
+        String::from_utf8(output.stdout).context("the keyring entry is not valid UTF-8")?;
+    if secret.trim().is_empty() {
+        bail!("the keyring entry for agy is empty");
+    }
+    Ok(secret)
+}
+
+/// Read the generic credential go-keyring writes to the Windows Credential
+/// Manager under the "service:account" target name.
+///
+/// `CredReadW` hands back a blob that go-keyring wrote as UTF-8, so it is
+/// decoded as UTF-8 rather than as a UTF-16 Windows string.
+#[cfg(windows)]
+fn read_keyring_secret() -> Result<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::{
+        CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
+    };
+
+    let target = HSTRING::from(keyring_target_name());
+    let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+
+    // SAFETY: `target` outlives the call, and `credential` is a valid out-pointer.
+    // On success Windows allocates the buffer and we free it with `CredFree`.
+    unsafe {
+        CredReadW(&target, CRED_TYPE_GENERIC, None, &mut credential).map_err(|error| {
+            if error.code() == ERROR_NOT_FOUND.to_hresult() {
+                anyhow!(
+                    "Credential Manager has no '{}' entry. Run 'agy' in Terminal and sign in",
+                    keyring_target_name()
+                )
+            } else {
+                anyhow!(
+                    "could not read the '{}' credential ({error})",
+                    keyring_target_name()
+                )
+            }
+        })?;
+    }
+
+    if credential.is_null() {
+        bail!("Credential Manager returned an empty credential for agy");
+    }
+
+    // SAFETY: `credential` is non-null and owned by us until `CredFree`.
+    let secret = unsafe {
+        let blob = (*credential).CredentialBlob;
+        let length = (*credential).CredentialBlobSize as usize;
+        let bytes = if blob.is_null() || length == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(blob, length).to_vec()
+        };
+        CredFree(credential as *const _);
+        bytes
+    };
+
+    if secret.is_empty() {
+        bail!("the Credential Manager entry for agy is empty");
+    }
+    String::from_utf8(secret).context("the Credential Manager entry is not valid UTF-8")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn read_keyring_secret() -> Result<String> {
+    bail!(
+        "reading agy's keyring session is not supported on this platform. Point HANDY_ANTIGRAVITY_TOKEN_PATH at a file containing agy's OAuth session"
+    )
+}
+
+/// agy stores the same JSON envelope in a file and in the keyring, except that
+/// go-keyring may base64-encode the value behind a marker prefix.
+fn parse_token_payload(payload: &str) -> Result<TokenDetails> {
+    let payload = payload.trim();
+    let decoded = match payload.strip_prefix(KEYRING_BASE64_PREFIX) {
+        Some(encoded) => {
+            let bytes = BASE64
+                .decode(encoded.trim())
+                .context("stored login is not valid base64")?;
+            String::from_utf8(bytes).context("stored login is not valid UTF-8")?
+        }
+        None => payload.to_string(),
+    };
+    let token: TokenFile =
+        serde_json::from_str(&decoded).context("stored login is not a recognized agy session")?;
     Ok(token.token)
 }
 
@@ -547,6 +789,126 @@ fn endpoint_host(endpoint: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Current agy builds keep the session in the OS keyring, where go-keyring
+    /// base64-encodes the value. Handy must read that shape, not just a file.
+    #[test]
+    fn parses_base64_wrapped_keyring_payload() {
+        let plain = r#"{"auth_method":"consumer","token":{"access_token":"secret","refresh_token":"unused","token_type":"Bearer","expiry":"2030-01-02T03:04:05Z"}}"#;
+        let wrapped = format!("{KEYRING_BASE64_PREFIX}{}", BASE64.encode(plain));
+
+        let from_wrapped = parse_token_payload(&wrapped).unwrap();
+        let from_plain = parse_token_payload(plain).unwrap();
+
+        assert_eq!(from_wrapped.access_token, "secret");
+        assert_eq!(from_wrapped.access_token, from_plain.access_token);
+        assert_eq!(from_wrapped.expiry().unwrap(), from_plain.expiry().unwrap());
+    }
+
+    #[test]
+    fn keyring_payload_with_trailing_whitespace_still_parses() {
+        let plain = r#"{"token":{"access_token":"secret","expiry":"2030-01-02T03:04:05Z"}}"#;
+        let wrapped = format!("{KEYRING_BASE64_PREFIX}{}\n", BASE64.encode(plain));
+        assert_eq!(
+            parse_token_payload(&wrapped).unwrap().access_token,
+            "secret"
+        );
+    }
+
+    #[test]
+    fn rejects_payload_that_is_not_an_agy_session() {
+        assert!(parse_token_payload("not json at all").is_err());
+        // A bare Google credential file (no "token" envelope) is not agy's shape.
+        assert!(parse_token_payload(r#"{"access_token":"x","expiry_date":1}"#).is_err());
+    }
+
+    /// An install with no legacy token file must fall through to the keyring
+    /// rather than reporting the signed-in account as missing.
+    #[test]
+    fn defaults_to_keyring_when_no_legacy_token_file_exists() {
+        let home = std::env::temp_dir().join("handy-antigravity-absent-home");
+        assert_eq!(token_source(&home), TokenSource::Keyring);
+    }
+
+    #[test]
+    fn prefers_legacy_token_file_when_present() {
+        let home =
+            std::env::temp_dir().join(format!("handy-antigravity-legacy-{}", std::process::id()));
+        let token = home.join(TOKEN_RELATIVE_PATH);
+        fs::create_dir_all(token.parent().unwrap()).unwrap();
+        fs::write(&token, "{}").unwrap();
+
+        let source = token_source(&home);
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(source, TokenSource::File(token));
+    }
+
+    /// go-keyring documents the Windows equivalent of a service/account pair as
+    /// a single `cmdkey /generic:"service:user"` target, so the joined name is
+    /// what Credential Manager must be asked for.
+    #[test]
+    fn windows_target_name_joins_service_and_account() {
+        assert_eq!(keyring_target_name(), "gemini:antigravity");
+    }
+
+    /// A bare "agy" is not executable on Windows, so discovery has to try the
+    /// extension variants before giving up.
+    #[test]
+    fn agy_binary_names_cover_the_platform() {
+        assert!(AGY_BINARY_NAMES.contains(&"agy"));
+        if cfg!(windows) {
+            assert!(
+                AGY_BINARY_NAMES.contains(&"agy.exe"),
+                "Windows discovery must look for agy.exe"
+            );
+        }
+    }
+
+    #[test]
+    fn agy_install_candidates_are_absolute_and_named() {
+        let home = PathBuf::from(if cfg!(windows) {
+            "C:\\Users\\test"
+        } else {
+            "/home/test"
+        });
+        let candidates = agy_install_candidates(&home);
+        assert!(!candidates.is_empty(), "no fallback install locations");
+        assert!(candidates.iter().all(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("agy"))
+        }));
+    }
+
+    #[test]
+    fn describes_each_source_for_actionable_errors() {
+        assert!(TokenSource::Keyring.describe().contains(KEYRING_SERVICE));
+        assert_eq!(
+            TokenSource::File(PathBuf::from("/tmp/session.json")).describe(),
+            "/tmp/session.json"
+        );
+    }
+
+    /// Live check against this machine's real agy session. Ignored by default:
+    /// it touches the OS keyring and may raise an approval prompt. Run with
+    /// `cargo test --lib live_keyring_read_smoke -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_keyring_read_smoke() {
+        let details = read_token_from_keyring().expect("keyring read failed");
+        assert!(
+            !details.access_token.trim().is_empty(),
+            "empty access token"
+        );
+        let expiry = details.expiry().expect("invalid expiry");
+        println!("LIVE expiry        = {expiry}");
+        println!(
+            "LIVE needs_refresh = {}",
+            details.needs_refresh_at(Utc::now()).unwrap()
+        );
+        println!("LIVE token_len     = {}", details.access_token.len());
+    }
 
     #[test]
     fn parses_agy_token_and_refresh_window() {
