@@ -575,7 +575,7 @@ The goal is to create both a useful tool and a foundation for others to build up
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) file for details.
+Upstream Handy uses the [MIT License](LICENSE). Original contributions by dat-lequoc in this fork are licensed under [MITNC-1.0](LICENSE-MITNC).
 
 Handy is open-source software, but the Handy name, logo, icon, and brand assets are not open-source. Unofficial forks, rewrites, and redistributions must use their own branding and must not imply endorsement or affiliation.
 

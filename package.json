@@ -2,6 +2,7 @@
   "name": "handy-app",
   "private": true,
   "version": "0.9.6",
+  "license": "SEE LICENSE IN LICENSE-MITNC",
   "type": "module",
   "scripts": {
     "dev": "vite",
